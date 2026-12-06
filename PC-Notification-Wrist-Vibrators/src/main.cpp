@@ -263,7 +263,12 @@ static void printStatus() {
   uint16_t conn = connHandle;
   if (conn != BLE_CONN_HANDLE_INVALID) {
     BLEConnection* c = Bluefruit.Connection(conn);
-    Serial.printf("BLE: connected, interval %.2f ms\n", c ? c->getConnectionInterval() * 1.25f : 0.0f);
+    if (c) {
+      Serial.printf("BLE: connected, interval %.2f ms, latency %u, timeout %u ms\n",
+                    c->getConnectionInterval() * 1.25f, c->getSlaveLatency(), c->getSupervisionTimeout() * 10);
+    } else {
+      Serial.println("BLE: connected");
+    }
   } else {
     Serial.println("BLE: advertising");
   }
