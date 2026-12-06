@@ -3,6 +3,9 @@
 A wristband that buzzes when the PC gets a notification. Windows toast → Python bridge → Bluetooth LE →
 XIAO nRF52840 → DRV2605L → coin motor. Each notification plays **max strength, 0.5 s on / 0.1 s off, 3 times**.
 
+<img width="1427" height="1903" alt="20261206_193511" src="https://github.com/user-attachments/assets/21ca58ad-f35c-4498-ae41-b17f14c4166e" />
+
+
 ```
 3d-print/                         FreeCAD case + STL exports
 PC-Notification-Wrist-Vibrators/  PlatformIO firmware for the XIAO nRF52840
