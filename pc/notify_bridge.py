@@ -2,7 +2,7 @@
 PC side of the wrist notification buzzer.
 
 Watches Windows toast notifications and, for each new one, tells the WristBuzz band
-(XIAO nRF52840) over Bluetooth LE to play its pattern: max strength, 0.5 s on / 0.1 s off, x3.
+(XIAO nRF52840) over Bluetooth LE to play its pattern: max strength, 0.5 s on / 0.1 s off, x2.
 
     python notify_bridge.py              run the bridge (Ctrl+C to quit)
     python notify_bridge.py --test       connect, buzz once, exit
@@ -29,7 +29,7 @@ BUZZ_UUID = "7a1e0002-5c3b-4c8e-9f2a-6b1d2c3e4f50"
 BATTERY_UUID = "00002a19-0000-1000-8000-00805f9b34fb"
 CMD_NOTIFY = b"\x01"
 
-# One full pattern is 3*0.5 + 2*0.1 = 1.7 s, so don't send again sooner than that.
+# One full pattern is 2*0.5 + 0.1 = 1.1 s, so don't send again sooner than that.
 DEFAULT_COOLDOWN = 2.0
 
 
@@ -187,7 +187,7 @@ async def main() -> None:
             log("Test failed: could not connect to the band")
             sys.exit(1)
         ok = await band.buzz()
-        log("Test buzz sent: you should feel 3 x 0.5 s pulses" if ok else "Test buzz failed")
+        log("Test buzz sent: you should feel 2 x 0.5 s pulses" if ok else "Test buzz failed")
         await asyncio.sleep(4)
         ble_task.cancel()
         sys.exit(0 if ok else 1)

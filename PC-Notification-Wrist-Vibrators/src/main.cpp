@@ -7,14 +7,21 @@
  *   Service   7a1e0001-5c3b-4c8e-9f2a-6b1d2c3e4f50
  *   Buzz chr  7a1e0002-5c3b-4c8e-9f2a-6b1d2c3e4f50   (write / write-without-response)
  *
- *   0x01                         notification: max strength, 0.5 s on / 0.1 s off, x3
+ *   0x01                         notification: max strength, 0.5 s on / 0.1 s off, x2
  *   0x00                         stop
  *   0x02 cnt on10 off10 str      custom: cnt pulses, on/off in 10 ms units, strength 0..127
  *
+ *   Charge chr 7a1e0003-5c3b-4c8e-9f2a-6b1d2c3e4f50  (read / notify)
+ *   0 = on battery, 1 = charging, 2 = charged (USB in, charge done)
+ *
  * Standard Battery Service (0x180F) reports battery %.
  *
+ * Charge detect: a pin-change interrupt on P0.17 (BQ25101 ~CHG, LOW while charging)
+ * buzzes once when charging starts, twice when USB is unplugged, three times when
+ * the battery is full, and times how long each charge took.
+ *
  * USB serial test commands (115200): b = notification pattern, t = short tap,
- * s = stop, v = battery, i = status, h = help.
+ * s = stop, v = battery, c = charge state, i = status, h = help.
  *
  * Wiring: 3V3->VIN, GND->GND, D4->SDA, D5->SCL, OUT+/OUT- -> motor.
  */
@@ -26,8 +33,8 @@
 // ---------------------------------------------------------------- settings
 static const char*    DEVICE_NAME      = "WristBuzz";
 
-// Notification pattern requested: max vibration, 0.5 s on, 0.1 s off, three times
-static const uint8_t  NOTIFY_COUNT     = 3;
+// Notification pattern requested: max vibration, 0.5 s on, 0.1 s off, two times
+static const uint8_t  NOTIFY_COUNT     = 2;
 static const uint16_t NOTIFY_ON_MS     = 500;
 static const uint16_t NOTIFY_OFF_MS    = 100;
 static const uint8_t  MAX_STRENGTH     = 0x7F;   // full scale in signed RTP mode
@@ -45,15 +52,22 @@ static const uint16_t CONN_TIMEOUT_MS  = 6000;
 
 static const uint32_t BATTERY_PERIOD_MS = 60000;
 
+// Charge detect: ~CHG from the BQ25101 charger, open drain, LOW while charging.
+static const uint8_t  PIN_CHG           = 23;     // D23 = P0.17
+static const uint32_t CHG_DEBOUNCE_MS   = 300;    // act once the pin has been quiet this long
+
 // ---------------------------------------------------------------- BLE objects
 // 128-bit UUIDs, least-significant byte first
 static const uint8_t SVC_UUID[16] = {0x50, 0x4f, 0x3e, 0x2c, 0x1d, 0x6b, 0x2a, 0x9f,
                                      0x8e, 0x4c, 0x3b, 0x5c, 0x01, 0x00, 0x1e, 0x7a};
 static const uint8_t CHR_UUID[16] = {0x50, 0x4f, 0x3e, 0x2c, 0x1d, 0x6b, 0x2a, 0x9f,
                                      0x8e, 0x4c, 0x3b, 0x5c, 0x02, 0x00, 0x1e, 0x7a};
+static const uint8_t CHG_UUID[16] = {0x50, 0x4f, 0x3e, 0x2c, 0x1d, 0x6b, 0x2a, 0x9f,
+                                     0x8e, 0x4c, 0x3b, 0x5c, 0x03, 0x00, 0x1e, 0x7a};
 
 BLEService        buzzSvc(SVC_UUID);
 BLECharacteristic buzzChr(CHR_UUID);
+BLECharacteristic chargeChr(CHG_UUID);
 BLEDis            bledis;
 BLEBas            blebas;
 
@@ -70,6 +84,9 @@ struct Pattern {
 
 static const Pattern NOTIFY_PATTERN = {NOTIFY_COUNT, NOTIFY_ON_MS, NOTIFY_OFF_MS, MAX_STRENGTH};
 static const Pattern TAP_PATTERN    = {1, 150, 0, MAX_STRENGTH};
+static const Pattern CHG_START_PATTERN  = {1, 150, 0,   MAX_STRENGTH};   // charging started
+static const Pattern CHG_UNPLUG_PATTERN = {2, 150, 150, MAX_STRENGTH};   // USB unplugged
+static const Pattern CHG_FULL_PATTERN   = {3, 150, 150, MAX_STRENGTH};   // battery full
 static const Pattern STOP_PATTERN   = {0, 0, 0, 0};
 
 // BLE callbacks run in the Bluefruit task; they only queue a pattern, loop() plays it.
@@ -172,6 +189,80 @@ static void updateBattery() {
   blebas.write(batteryPercent(mv));
 }
 
+// ---------------------------------------------------------------- charge detect (interrupt)
+enum ChargeState : uint8_t { CHG_ON_BATTERY = 0, CHG_CHARGING = 1, CHG_CHARGED = 2 };
+
+static volatile uint32_t chgEdgeMs     = 0;      // set by the ISR
+static volatile uint32_t chgEdges      = 0;      // edges seen by the ISR (for testing)
+static volatile bool     chgPending    = false;  // set by the ISR, cleared by loop()
+static ChargeState       chargeState   = CHG_ON_BATTERY;
+static uint32_t          chargeStartMs = 0;
+static uint32_t          lastChargeMs  = 0;      // length of the last finished charge
+
+// GPIOTE interrupt on every edge of ~CHG. Kept tiny: it only notes the time.
+static void onChgEdge() {
+  chgEdgeMs = millis();
+  chgEdges++;
+  chgPending = true;
+}
+
+static bool usbPowered() {
+  uint32_t reg = 0;
+  sd_power_usbregstatus_get(&reg);   // SoftDevice call: needs Bluefruit.begin() first
+  return reg & POWER_USBREGSTATUS_VBUSDETECT_Msk;
+}
+
+static ChargeState readChargeState() {
+  if (digitalRead(PIN_CHG) == LOW) return CHG_CHARGING;
+  return usbPowered() ? CHG_CHARGED : CHG_ON_BATTERY;
+}
+
+static const char* chargeName(ChargeState s) {
+  switch (s) {
+    case CHG_CHARGING: return "charging";
+    case CHG_CHARGED:  return "charged";
+    default:           return "on battery";
+  }
+}
+
+static void publishCharge() {
+  uint8_t v = chargeState;
+  chargeChr.write8(v);
+  uint16_t conn = connHandle;
+  if (conn != BLE_CONN_HANDLE_INVALID) chargeChr.notify8(conn, v);
+}
+
+static void setupCharge() {
+  pinMode(PIN_CHG, INPUT_PULLUP);   // open drain; the pull-up only conducts while charging
+  chargeState = readChargeState();
+  if (chargeState == CHG_CHARGING) chargeStartMs = millis();
+  attachInterrupt(digitalPinToInterrupt(PIN_CHG), onChgEdge, CHANGE);
+  publishCharge();
+}
+
+// Called from loop(): acts once ~CHG has been quiet for CHG_DEBOUNCE_MS.
+static void handleCharge() {
+  if (!chgPending || millis() - chgEdgeMs < CHG_DEBOUNCE_MS) return;
+  chgPending = false;
+  ChargeState now = readChargeState();
+  if (now == chargeState) return;
+  ChargeState was = chargeState;
+  chargeState = now;
+
+  if (now == CHG_CHARGING) {
+    chargeStartMs = millis();
+    queuePattern(CHG_START_PATTERN);
+  } else {
+    if (was == CHG_CHARGING) lastChargeMs = millis() - chargeStartMs;
+    queuePattern(now == CHG_CHARGED ? CHG_FULL_PATTERN : CHG_UNPLUG_PATTERN);
+  }
+  Serial.printf("Charge: %s -> %s", chargeName(was), chargeName(now));
+  if (was == CHG_CHARGING) Serial.printf("  (charged for %lu s)", lastChargeMs / 1000);
+  Serial.println();
+  publishCharge();
+  updateBattery();
+}
+
 // ---------------------------------------------------------------- BLE callbacks
 static void onBuzzWrite(uint16_t, BLECharacteristic*, uint8_t* data, uint16_t len) {
   if (len == 0) return;
@@ -226,6 +317,11 @@ static void setupBle() {
   buzzChr.setWriteCallback(onBuzzWrite);
   buzzChr.begin();
 
+  chargeChr.setProperties(CHR_PROPS_READ | CHR_PROPS_NOTIFY);
+  chargeChr.setPermission(SECMODE_OPEN, SECMODE_NO_ACCESS);
+  chargeChr.setFixedLen(1);
+  chargeChr.begin();
+
   Bluefruit.Advertising.addFlags(BLE_GAP_ADV_FLAGS_LE_ONLY_GENERAL_DISC_MODE);
   Bluefruit.Advertising.addTxPower();
   Bluefruit.Advertising.addService(buzzSvc);
@@ -253,7 +349,16 @@ static void maybeRequestConnParams() {
 
 // ---------------------------------------------------------------- serial test
 static void printHelp() {
-  Serial.println(F("Commands: b=notification buzz  t=short tap  s=stop  v=battery  i=status  h=help"));
+  Serial.println(F("Commands: b=notification buzz  t=short tap  s=stop  v=battery  c=charge  i=status  h=help"));
+}
+
+static void printCharge() {
+  Serial.printf("Charge: %s  (~CHG pin %s, USB %s, %lu interrupts)",
+                chargeName(chargeState), digitalRead(PIN_CHG) ? "HIGH" : "LOW",
+                usbPowered() ? "present" : "absent", (unsigned long)chgEdges);
+  if (chargeState == CHG_CHARGING) Serial.printf("  charging for %lu s", (millis() - chargeStartMs) / 1000);
+  else if (lastChargeMs) Serial.printf("  last charge took %lu s", lastChargeMs / 1000);
+  Serial.println();
 }
 
 static void printStatus() {
@@ -274,6 +379,7 @@ static void printStatus() {
   }
   uint16_t mv = readBatteryMv();
   Serial.printf("Battery: %u mV (%u%%)\n", mv, batteryPercent(mv));
+  printCharge();
 }
 
 static void handleSerial() {
@@ -284,6 +390,7 @@ static void handleSerial() {
       case 't': Serial.println("buzz: tap");                  queuePattern(TAP_PATTERN);    break;
       case 's': Serial.println("stop");                       queuePattern(STOP_PATTERN);   break;
       case 'v': { uint16_t mv = readBatteryMv(); Serial.printf("Battery: %u mV (%u%%)\n", mv, batteryPercent(mv)); } break;
+      case 'c': printCharge(); break;
       case 'i': printStatus(); break;
       case 'h': case '?': printHelp(); break;
       default: break;
@@ -308,6 +415,7 @@ void setup() {
   Wire.begin();
   drvOk = setupDrv();
   setupBle();
+  setupCharge();
   updateBattery();
   lastBatteryMs = millis();
 
@@ -327,6 +435,7 @@ void loop() {
   }
 
   handleSerial();
+  handleCharge();
   maybeRequestConnParams();
 
   if (millis() - lastBatteryMs > BATTERY_PERIOD_MS) {

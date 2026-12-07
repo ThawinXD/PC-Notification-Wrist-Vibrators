@@ -1,7 +1,7 @@
 # PC Notification Wrist Vibrator
 
 A wristband that buzzes when the PC gets a notification. Windows toast → Python bridge → Bluetooth LE →
-XIAO nRF52840 → DRV2605L → coin motor. Each notification plays **max strength, 0.5 s on / 0.1 s off, 3 times**.
+XIAO nRF52840 → DRV2605L → coin motor. Each notification plays **max strength, 0.5 s on / 0.1 s off, 2 times**.
 
 <img width="1427" height="1903" alt="20261206_193511" src="https://github.com/user-attachments/assets/21ca58ad-f35c-4498-ae41-b17f14c4166e" />
 
@@ -38,7 +38,22 @@ If upload can't find the port, double-tap the XIAO reset button to enter the boo
 On boot the band gives one short tap, which shows the driver and motor work. Then it advertises as **WristBuzz**.
 
 Serial test commands (115200 baud): `b` notification pattern · `t` short tap · `s` stop · `v` battery ·
-`i` status (DRV2605L found?, BLE state, battery) · `h` help.
+`c` charge state · `i` status (DRV2605L found?, BLE state, battery, charge) · `h` help.
+
+### Charge detect (pin interrupt)
+
+The charger chip (BQ25101) pulls **P0.17 (`~CHG`, D23)** LOW while it is charging. The firmware sets it to
+`INPUT_PULLUP` and attaches a `CHANGE` interrupt. The interrupt handler only records the time of the edge. Once
+the pin has been quiet for 300 ms, `loop()` reads the pin plus the nRF52840's USB VBUS flag and works out the state:
+
+| `~CHG` | USB | State | Buzz |
+|---|---|---|---|
+| LOW | present | charging | 1 short |
+| HIGH | absent | on battery (unplugged) | 2 short |
+| HIGH | present | charged (full) | 3 short |
+
+It also times each charge (`c` prints it) and sends the state over BLE. No extra hardware is needed, and the
+pull-up only draws current while USB is plugged in and charging.
 
 ### BLE protocol
 
@@ -46,11 +61,12 @@ Serial test commands (115200 baud): `b` notification pattern · `t` short tap ·
 |---|---|
 | Service | `7a1e0001-5c3b-4c8e-9f2a-6b1d2c3e4f50` |
 | Buzz characteristic (write) | `7a1e0002-5c3b-4c8e-9f2a-6b1d2c3e4f50` |
+| Charge characteristic (read / notify) | `7a1e0003-5c3b-4c8e-9f2a-6b1d2c3e4f50`: `0` on battery, `1` charging, `2` charged |
 | Battery level | standard `0x180F` / `0x2A19` |
 
 Bytes written to the buzz characteristic:
 
-- `01`: notification pattern (3 × 0.5 s on / 0.1 s off at max)
+- `01`: notification pattern (2 × 0.5 s on / 0.1 s off at max)
 - `00`: stop
 - `02 cnt on off str`: custom pattern. `cnt` pulses (max 10), `on`/`off` in 10 ms units, strength `0..127`.
   For example, `02 02 0A 0A 7F` gives two 100 ms pulses.
